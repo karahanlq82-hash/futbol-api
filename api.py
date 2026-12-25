@@ -31,19 +31,31 @@ def load_leagues() -> List[Dict[str, Any]]:
     with LEAGUES_PATH.open("r", encoding="utf-8") as f:
         data = json.load(f)
 
+    raw_items: List[Any] = []
     if isinstance(data, list):
-        return data
+        raw_items = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("leagues"), list):
+            raw_items = data["leagues"]
+        else:
+            for key in ("tier_1_core", "tier_2_expanded", "tier_3_fallback_only"):
+                items = data.get(key, [])
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict):
+                            entry = dict(item)
+                            entry.setdefault("tier", key)
+                            raw_items.append(entry)
+                        else:
+                            raw_items.append(item)
 
-    combined: List[Dict[str, Any]] = []
-    for key in ("tier_1_core", "tier_2_expanded", "tier_3_fallback_only"):
-        items = data.get(key, [])
-        if isinstance(items, list):
-            for item in items:
-                if isinstance(item, dict):
-                    entry = dict(item)
-                    entry.setdefault("tier", key)
-                    combined.append(entry)
-    return combined
+    normalized: List[Dict[str, Any]] = []
+    for item in raw_items:
+        if isinstance(item, str):
+            normalized.append({"id": item})
+        elif isinstance(item, dict) and item.get("id"):
+            normalized.append(item)
+    return normalized
 
 
 def load_keys() -> List[Dict[str, Any]]:
