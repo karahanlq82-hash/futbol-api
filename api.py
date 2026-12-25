@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import secrets
 import time
@@ -9,7 +10,7 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
-app = FastAPI(title="Futbol API", version="1.2.0")
+app = FastAPI(title="Futbol API", version="1.3.0")
 
 BASE_DIR = Path(__file__).resolve().parent
 KEYS_FILE = BASE_DIR / "api_keys.json"
@@ -63,25 +64,40 @@ def verify_api_key(x_api_key: Optional[str]) -> None:
 
 
 def load_leagues() -> List[Dict[str, Any]]:
+    default_leagues = [
+        {"id": "EN1", "name": "Premier League"},
+        {"id": "TR1", "name": "Süper Lig"},
+        {"id": "ES1", "name": "La Liga"},
+        {"id": "IT1", "name": "Serie A"},
+        {"id": "DE1", "name": "Bundesliga"},
+        {"id": "FR1", "name": "Ligue 1"},
+        {"id": "UCL", "name": "UEFA Champions League"},
+    ]
     if not LEAGUES_FILE.exists():
-        return [
-            {"id": "EN1", "name": "Premier League"},
-            {"id": "TR1", "name": "Süper Lig"},
-            {"id": "ES1", "name": "La Liga"},
-            {"id": "IT1", "name": "Serie A"},
-            {"id": "DE1", "name": "Bundesliga"},
-            {"id": "FR1", "name": "Ligue 1"},
-            {"id": "UCL", "name": "UEFA Champions League"},
-        ]
+        return default_leagues
     try:
         data = json.loads(LEAGUES_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
+        if isinstance(data, list) and data:
+            return data
+        return default_leagues
     except Exception:
-        return []
+        return default_leagues
 
 
 class KeyCreateRequest(BaseModel):
     label: str = "client"
+
+
+class MatchStats(BaseModel):
+    home_gf: float = 1.4
+    home_ga: float = 1.1
+    away_gf: float = 1.2
+    away_ga: float = 1.3
+    home_corners: float = 5.2
+    away_corners: float = 4.6
+    home_form_pts: float = 9.0       # Son 5 maç puanı (0-15)
+    away_form_pts: float = 8.0       # Son 5 maç puanı (0-15)
+    congestion_diff: float = 0.0     # Pozitifse ev sahibi daha dinç
 
 
 class PredictRequest(BaseModel):
@@ -89,30 +105,17 @@ class PredictRequest(BaseModel):
     home_team: str
     away_team: str
     market: str = "1X2"
+    stats: Optional[MatchStats] = None
     home_odds: Optional[float] = None
     draw_odds: Optional[float] = None
     away_odds: Optional[float] = None
     over_2_5_odds: Optional[float] = None
-    under_2_5_odds: Optional[float] = None
-    btts_yes_odds: Optional[float] = None
+    corners_over_8_5_odds: Optional[float] = None
+    corners_over_9_5_odds: Optional[float] = None
 
 
-def _clean_two_way_probs(
-    odds_a: Optional[float],
-    odds_b: Optional[float],
-    fallback_a: float,
-) -> Tuple[float, float, str]:
-    if odds_a and odds_b and odds_a > 1.0 and odds_b > 1.0:
-        inv_a = 1.0 / odds_a
-        inv_b = 1.0 / odds_b
-        total = inv_a + inv_b
-        pa = round(inv_a / total, 4)
-        pb = round(1.0 - pa, 4)
-        return pa, pb, "market_odds"
-    if odds_a and odds_a > 1.0:
-        pa = round(min(max((1.0 / odds_a) * 0.94, 0.15), 0.90), 4)
-        return pa, round(1.0 - pa, 4), "single_odds_est"
-    return fallback_a, round(1.0 - fallback_a, 4), "baseline"
+def poisson_pmf(k: int, lam: float) -> float:
+    return (math.exp(-lam) * (lam ** k)) / math.factorial(k)
 
 
 def _extract_fixture_teams(item: Dict[str, Any]) -> Tuple[str, str]:
@@ -130,10 +133,18 @@ def _extract_fixture_teams(item: Dict[str, Any]) -> Tuple[str, str]:
     return home_name, away_name
 
 
+def _value_edge(prob: float, odds: Optional[float]) -> Optional[float]:
+    if not odds or odds <= 1.0:
+        return None
+    implied = 1.0 / odds
+    return round((prob - implied) * 100, 1)
+
+
 @app.get("/")
 def root() -> Dict[str, Any]:
     return {
         "status": "ok",
+        "version": "1.3.0",
         "provider_configured": bool(FOOTBALL_API_KEY),
         "provider_base": FOOTBALL_API_BASE,
     }
@@ -238,92 +249,131 @@ def predict(
     x_api_key: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     verify_api_key(x_api_key)
-    leagues = {l.get("id"): l for l in load_leagues() if isinstance(l, dict)}
-    league_info = leagues.get(payload.league_id.upper()) or leagues.get(payload.league_id)
+    league_code = payload.league_id.upper()
+    leagues = {str(l.get("id", "")).upper(): l for l in load_leagues() if isinstance(l, dict)}
+    league_info = leagues.get(league_code)
 
-    if (
-        payload.home_odds
-        and payload.draw_odds
-        and payload.away_odds
-        and min(payload.home_odds, payload.draw_odds, payload.away_odds) > 1.0
-    ):
-        inv_h = 1.0 / payload.home_odds
-        inv_d = 1.0 / payload.draw_odds
-        inv_a = 1.0 / payload.away_odds
-        total = inv_h + inv_d + inv_a
-        probs_1x2 = {
-            "home": round(inv_h / total, 4),
-            "draw": round(inv_d / total, 4),
-            "away": round(inv_a / total, 4),
-        }
-        odds_source = "provided_market_odds"
-    else:
-        base_home = 0.44 if payload.league_id.upper() in {"EN1", "DE1", "ES1", "TR1"} else 0.42
-        probs_1x2 = {
-            "home": base_home,
-            "draw": 0.28,
-            "away": round(1.0 - base_home - 0.28, 4),
-        }
-        odds_source = "baseline_model"
+    has_stats = payload.stats is not None
+    stats = payload.stats or MatchStats()
 
-    fair_odds_1x2 = {k: round(1.0 / v, 2) for k, v in probs_1x2.items()}
+    # Form ve dinlenme etkisi (sınırlı ve dengeli)
+    form_diff = max(min(stats.home_form_pts - stats.away_form_pts, 12.0), -12.0)
+    rest_diff = max(min(stats.congestion_diff, 3.0), -3.0)
 
-    over_prob, under_prob, ou_source = _clean_two_way_probs(
-        payload.over_2_5_odds,
-        payload.under_2_5_odds,
-        fallback_a=0.56 if payload.league_id.upper() in {"EN1", "DE1"} else 0.52,
-    )
+    form_factor = 1.0 + (form_diff * 0.015)
+    rest_factor = 1.0 + (rest_diff * 0.02)
 
-    if payload.btts_yes_odds and payload.btts_yes_odds > 1.0:
-        btts_prob = round(min(max((1.0 / payload.btts_yes_odds) * 0.94, 0.20), 0.85), 4)
-    else:
-        btts_prob = round(min(max(0.45 + probs_1x2["draw"] * 0.45, 0.40), 0.72), 4)
+    # Beklenen gol (xG yaklaşımı)
+    lam_home = max(0.35, ((stats.home_gf + stats.away_ga) / 2.0) * form_factor * rest_factor)
+    lam_away = max(0.30, ((stats.away_gf + stats.home_ga) / 2.0) / max(rest_factor, 0.85))
 
-    dc_1x = max(probs_1x2["home"] + probs_1x2["draw"], 0.01)
-    dc_x2 = max(probs_1x2["draw"] + probs_1x2["away"], 0.01)
+    # 0-6 gol matrisiyle Poisson dağılımı
+    home_win = draw = away_win = over_25 = btts_yes = 0.0
+    max_g = 6
+    for h in range(max_g + 1):
+        ph = poisson_pmf(h, lam_home)
+        for a in range(max_g + 1):
+            pa = poisson_pmf(a, lam_away)
+            p = ph * pa
+            if h > a:
+                home_win += p
+            elif h == a:
+                draw += p
+            else:
+                away_win += p
+            if (h + a) >= 3:
+                over_25 += p
+            if h >= 1 and a >= 1:
+                btts_yes += p
 
-    candidates = [
+    total_1x2 = max(home_win + draw + away_win, 1e-9)
+    probs_1x2 = {
+        "home": round(home_win / total_1x2, 4),
+        "draw": round(draw / total_1x2, 4),
+        "away": round(away_win / total_1x2, 4),
+    }
+
+    dc_1x = min(probs_1x2["home"] + probs_1x2["draw"], 0.99)
+    dc_x2 = min(probs_1x2["draw"] + probs_1x2["away"], 0.99)
+    under_25 = max(1.0 - over_25, 0.01)
+
+    # Korner beklentisi
+    exp_corners = (stats.home_corners + stats.away_corners) * (0.96 + 0.01 * rest_diff)
+    over_85_corners = 1.0 / (1.0 + math.exp(-(exp_corners - 8.5) * 0.65))
+    over_95_corners = 1.0 / (1.0 + math.exp(-(exp_corners - 9.5) * 0.65))
+
+    candidates: List[Dict[str, Any]] = [
         {
             "pick": "2.5 Üst",
-            "confidence_pct": round(over_prob * 100, 1),
-            "fair_odds": round(1.0 / max(over_prob, 0.01), 2),
+            "confidence_pct": round(over_25 * 100, 1),
+            "fair_odds": round(1.0 / max(over_25, 0.01), 2),
+            "value_edge_pct": _value_edge(over_25, payload.over_2_5_odds),
             "risk": "Orta",
         },
         {
             "pick": "2.5 Alt",
-            "confidence_pct": round(under_prob * 100, 1),
-            "fair_odds": round(1.0 / max(under_prob, 0.01), 2),
+            "confidence_pct": round(under_25 * 100, 1),
+            "fair_odds": round(1.0 / under_25, 2),
+            "value_edge_pct": None,
             "risk": "Orta",
         },
         {
             "pick": f"1X Çifte Şans ({payload.home_team})",
             "confidence_pct": round(dc_1x * 100, 1),
             "fair_odds": round(1.0 / dc_1x, 2),
+            "value_edge_pct": None,
             "risk": "Düşük",
         },
         {
             "pick": f"X2 Çifte Şans ({payload.away_team})",
             "confidence_pct": round(dc_x2 * 100, 1),
             "fair_odds": round(1.0 / dc_x2, 2),
+            "value_edge_pct": None,
             "risk": "Düşük",
         },
         {
             "pick": "KG Var",
-            "confidence_pct": round(btts_prob * 100, 1),
-            "fair_odds": round(1.0 / max(btts_prob, 0.01), 2),
+            "confidence_pct": round(btts_yes * 100, 1),
+            "fair_odds": round(1.0 / max(btts_yes, 0.01), 2),
+            "value_edge_pct": None,
             "risk": "Orta",
+        },
+        {
+            "pick": "8.5 Korner Üst",
+            "confidence_pct": round(over_85_corners * 100, 1),
+            "fair_odds": round(1.0 / max(over_85_corners, 0.01), 2),
+            "value_edge_pct": _value_edge(over_85_corners, payload.corners_over_8_5_odds),
+            "risk": "Orta",
+        },
+        {
+            "pick": "9.5 Korner Üst",
+            "confidence_pct": round(over_95_corners * 100, 1),
+            "fair_odds": round(1.0 / max(over_95_corners, 0.01), 2),
+            "value_edge_pct": _value_edge(over_95_corners, payload.corners_over_9_5_odds),
+            "risk": "Orta-Yüksek",
         },
     ]
 
-    best_play = max(candidates, key=lambda c: c["confidence_pct"])
+    candidates.sort(key=lambda c: c["confidence_pct"], reverse=True)
 
     return {
-        "league_id": payload.league_id.upper(),
+        "league_id": league_code,
         "league_found": league_info is not None,
         "match": f"{payload.home_team} vs {payload.away_team}",
-        "odds_source": odds_source,
-        "ou_source": ou_source,
-        "fair_odds_1x2": fair_odds_1x2,
-        "best_play": best_play,
-        "all_options": sorted(candidates, key=lambda c: c["confidence_pct"], reverse=True),
+        "model": "poisson_stats_v1",
+        "stats_provided": has_stats,
+        "expected_goals": {
+            "home": round(lam_home, 2),
+            "away": round(lam_away, 2),
+        },
+        "expected_corners": round(exp_corners, 1),
+        "probabilities_1x2": probs_1x2,
+        "fair_odds_1x2": {k: round(1.0 / max(v, 0.01), 2) for k, v in probs_1x2.items()},
+        "best_play": candidates[0],
+        "all_options": candidates,
+        "note": (
+            "Takım istatistikleri kullanıldı."
+            if has_stats
+            else "İstatistik gönderilmediği için varsayılan temel değerlerle hesaplandı."
+        ),
     }
