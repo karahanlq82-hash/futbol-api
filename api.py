@@ -14,16 +14,20 @@ LEAGUES_PATH = BASE_DIR / "leagues.json"
 KEYS_PATH = BASE_DIR / "api_keys.json"
 
 FOOTBALL_API_KEY = os.getenv("FOOTBALL_API_KEY", "").strip()
-FOOTBALL_API_BASE = os.getenv("FOOTBALL_API_BASE", "https://v3.football.api-sports.io").rstrip("/")
+FOOTBALL_API_BASE = os.getenv(
+    "FOOTBALL_API_BASE",
+    "https://api.sportmonks.com/v3/football",
+).rstrip("/")
 CACHE_TTL_SECONDS = 600  # 10 dakika
 
+# İç lig kodu -> Sportmonks league_id eşleşmesi (kendi planındaki ID'lere göre güncelle)
 LEAGUE_PROVIDER_MAP: Dict[str, int] = {
-    "TR1": 203,
-    "EN1": 39,
-    "ES1": 140,
-    "IT1": 135,
-    "DE1": 78,
-    "FR1": 61,
+    "TR1": 600,
+    "EN1": 8,
+    "ES1": 564,
+    "IT1": 384,
+    "DE1": 82,
+    "FR1": 301,
     "UCL": 2,
 }
 
@@ -105,40 +109,81 @@ def verify_api_key(x_api_key: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="Geçersiz API anahtarı")
 
 
+def _extract_teams(item: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    participants = item.get("participants") or []
+    home_team: Optional[str] = None
+    away_team: Optional[str] = None
+
+    for team in participants:
+        if not isinstance(team, dict):
+            continue
+        meta = team.get("meta") or {}
+        location = meta.get("location")
+        if location == "home":
+            home_team = team.get("name")
+        elif location == "away":
+            away_team = team.get("name")
+
+    if home_team is None and len(participants) >= 1 and isinstance(participants[0], dict):
+        home_team = participants[0].get("name")
+    if away_team is None and len(participants) >= 2 and isinstance(participants[1], dict):
+        away_team = participants[1].get("name")
+
+    return home_team, away_team
+
+
 async def fetch_fixtures(date_str: str, league_id: Optional[str] = None) -> List[Dict[str, Any]]:
     if not FOOTBALL_API_KEY:
         raise HTTPException(status_code=503, detail="FOOTBALL_API_KEY tanımlı değil")
 
-    cache_key = f"{date_str}:{league_id or 'ALL'}"
+    provider_league_id = LEAGUE_PROVIDER_MAP.get(league_id) if league_id else None
+    cache_key = f"{date_str}:{provider_league_id or league_id or 'ALL'}"
     now = time.time()
     cached = _FIXTURE_CACHE.get(cache_key)
     if cached and (now - cached[0]) < CACHE_TTL_SECONDS:
         return cached[1]
 
-    params: Dict[str, Any] = {"date": date_str}
-    provider_league_id = LEAGUE_PROVIDER_MAP.get(league_id) if league_id else None
-    if provider_league_id:
-        params["league"] = provider_league_id
+    url = f"{FOOTBALL_API_BASE}/fixtures/date/{date_str}"
+    params: Dict[str, Any] = {
+        "api_token": FOOTBALL_API_KEY,
+        "include": "participants;league;state",
+    }
 
-    headers = {"x-apisports-key": FOOTBALL_API_KEY}
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.get(f"{FOOTBALL_API_BASE}/fixtures", params=params, headers=headers)
-        if resp.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"Dış API hatası: {resp.status_code}")
-        payload = resp.json()
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(url, params=params)
+            if resp.status_code != 200:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Dış API hatası: {resp.status_code}",
+                )
+            payload = resp.json()
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Dış API bağlantı hatası: {exc}") from exc
 
+    raw_items = payload.get("data") or []
     fixtures: List[Dict[str, Any]] = []
-    for item in payload.get("response", []):
-        league_obj = item.get("league", {})
-        teams_obj = item.get("teams", {})
-        fixture_obj = item.get("fixture", {})
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        item_league_id = item.get("league_id")
+        if provider_league_id is not None and item_league_id != provider_league_id:
+            continue
+
+        home_team, away_team = _extract_teams(item)
+        league_obj = item.get("league") or {}
+        state_obj = item.get("state") or {}
+
         fixtures.append({
-            "fixture_id": fixture_obj.get("id"),
-            "date": fixture_obj.get("date"),
-            "status": fixture_obj.get("status", {}).get("short"),
+            "fixture_id": item.get("id"),
+            "date": item.get("starting_at"),
+            "status": state_obj.get("short_name") or state_obj.get("state"),
             "league_name": league_obj.get("name"),
-            "home_team": teams_obj.get("home", {}).get("name"),
-            "away_team": teams_obj.get("away", {}).get("name"),
+            "home_team": home_team,
+            "away_team": away_team,
         })
 
     _FIXTURE_CACHE[cache_key] = (now, fixtures)
