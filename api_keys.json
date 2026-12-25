@@ -1,0 +1,13 @@
+{
+  "398f42f24f3a2d3979755905a9f562708f7d90223b94abd798adf0b426b941ec": {
+    "name": "site-backend",
+    "prefix": "fa_live_a0f757",
+    "daily_limit": 500,
+    "used_today": 0,
+    "last_reset": "2026-12-25",
+    "allowed_leagues": [
+      "ALL"
+    ],
+    "active": true
+  }
+}
