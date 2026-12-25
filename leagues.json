@@ -1,23 +1,29 @@
 {
-  "tier_1_core": [
-    { "id": "TR1", "name": "Trendyol Süper Lig", "country": "Türkiye", "priority": 1 },
-    { "id": "GB1", "name": "Premier League", "country": "İngiltere", "priority": 1 },
-    { "id": "ES1", "name": "La Liga", "country": "İspanya", "priority": 1 },
-    { "id": "IT1", "name": "Serie A", "country": "İtalya", "priority": 1 },
-    { "id": "L1",  "name": "Bundesliga", "country": "Almanya", "priority": 1 },
-    { "id": "FR1", "name": "Ligue 1", "country": "Fransa", "priority": 1 }
-  ],
-  "tier_2_expanded": [
-    { "id": "TR2", "name": "1. Lig", "country": "Türkiye", "priority": 2 },
-    { "id": "GB2", "name": "EFL Championship", "country": "İngiltere", "priority": 2 },
-    { "id": "NL1", "name": "Eredivisie", "country": "Hollanda", "priority": 2 },
-    { "id": "PO1", "name": "Liga Portugal", "country": "Portekiz", "priority": 2 },
-    { "id": "BE1", "name": "Pro League", "country": "Belçika", "priority": 2 },
-    { "id": "ES2", "name": "Segunda División", "country": "İspanya", "priority": 2 }
-  ],
-  "tier_3_fallback_only": [
-    { "id": "IT2", "name": "Serie B", "country": "İtalya", "priority": 3 },
-    { "id": "L2",  "name": "2. Bundesliga", "country": "Almanya", "priority": 3 },
-    { "id": "SC1", "name": "Scottish Premiership", "country": "İskoçya", "priority": 3 }
+  "leagues": [
+    { "id": "TR1", "name": "Trendyol Süper Lig", "country": "Türkiye" },
+    { "id": "TR2", "name": "Trendyol 1. Lig", "country": "Türkiye" },
+    { "id": "EN1", "name": "Premier League", "country": "İngiltere" },
+    { "id": "EN2", "name": "Championship", "country": "İngiltere" },
+    { "id": "ES1", "name": "La Liga", "country": "İspanya" },
+    { "id": "ES2", "name": "La Liga 2", "country": "İspanya" },
+    { "id": "IT1", "name": "Serie A", "country": "İtalya" },
+    { "id": "IT2", "name": "Serie B", "country": "İtalya" },
+    { "id": "DE1", "name": "Bundesliga", "country": "Almanya" },
+    { "id": "DE2", "name": "2. Bundesliga", "country": "Almanya" },
+    { "id": "FR1", "name": "Ligue 1", "country": "Fransa" },
+    { "id": "FR2", "name": "Ligue 2", "country": "Fransa" },
+    { "id": "PT1", "name": "Liga Portugal", "country": "Portekiz" },
+    { "id": "NL1", "name": "Eredivisie", "country": "Hollanda" },
+    { "id": "BE1", "name": "Pro League", "country": "Belçika" },
+    { "id": "SC1", "name": "Premiership", "country": "İskoçya" },
+    { "id": "AT1", "name": "Bundesliga", "country": "Avusturya" },
+    { "id": "CH1", "name": "Super League", "country": "İsviçre" },
+    { "id": "GR1", "name": "Super League", "country": "Yunanistan" },
+    { "id": "BR1", "name": "Série A", "country": "Brezilya" },
+    { "id": "AR1", "name": "Liga Profesional", "country": "Arjantin" },
+    { "id": "MX1", "name": "Liga MX", "country": "Meksika" },
+    { "id": "US1", "name": "MLS", "country": "ABD" },
+    { "id": "SA1", "name": "Pro League", "country": "Suudi Arabistan" },
+    { "id": "UCL", "name": "UEFA Champions League", "country": "Avrupa" }
   ]
 }
