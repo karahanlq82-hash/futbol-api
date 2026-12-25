@@ -10,11 +10,12 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
-app = FastAPI(title="Futbol API", version="1.3.0")
+app = FastAPI(title="Futbol API", version="1.4.0")
 
 BASE_DIR = Path(__file__).resolve().parent
 KEYS_FILE = BASE_DIR / "api_keys.json"
 LEAGUES_FILE = BASE_DIR / "leagues.json"
+HISTORY_FILE = BASE_DIR / "matches_history.json"
 
 FOOTBALL_API_KEY = os.getenv("FOOTBALL_API_KEY", "").strip()
 FOOTBALL_API_BASE = os.getenv(
@@ -77,11 +78,23 @@ def load_leagues() -> List[Dict[str, Any]]:
         return default_leagues
     try:
         data = json.loads(LEAGUES_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, list) and data:
-            return data
-        return default_leagues
+        return data if isinstance(data, list) and data else default_leagues
     except Exception:
         return default_leagues
+
+
+def load_history_matches() -> List[Dict[str, Any]]:
+    if not HISTORY_FILE.exists():
+        return []
+    try:
+        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_history_matches(matches: List[Dict[str, Any]]) -> None:
+    HISTORY_FILE.write_text(json.dumps(matches, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 class KeyCreateRequest(BaseModel):
@@ -95,16 +108,32 @@ class MatchStats(BaseModel):
     away_ga: float = 1.3
     home_corners: float = 5.2
     away_corners: float = 4.6
-    home_form_pts: float = 9.0       # Son 5 maç puanı (0-15)
-    away_form_pts: float = 8.0       # Son 5 maç puanı (0-15)
-    congestion_diff: float = 0.0     # Pozitifse ev sahibi daha dinç
+    home_form_pts: float = 9.0
+    away_form_pts: float = 8.0
+    congestion_diff: float = 0.0
+
+
+class HistoryMatchItem(BaseModel):
+    league_id: str
+    date: str = ""
+    home_team: str
+    away_team: str
+    home_goals: float
+    away_goals: float
+    home_corners: Optional[float] = None
+    away_corners: Optional[float] = None
+
+
+class HistoryIngestRequest(BaseModel):
+    matches: List[HistoryMatchItem]
 
 
 class PredictRequest(BaseModel):
     league_id: str
     home_team: str
     away_team: str
-    market: str = "1X2"
+    market: str = "ALL"
+    lookback: int = 10
     stats: Optional[MatchStats] = None
     home_odds: Optional[float] = None
     draw_odds: Optional[float] = None
@@ -136,17 +165,130 @@ def _extract_fixture_teams(item: Dict[str, Any]) -> Tuple[str, str]:
 def _value_edge(prob: float, odds: Optional[float]) -> Optional[float]:
     if not odds or odds <= 1.0:
         return None
-    implied = 1.0 / odds
-    return round((prob - implied) * 100, 1)
+    return round((prob - (1.0 / odds)) * 100, 1)
+
+
+def _weighted_avg(rows: List[Tuple[float, float]], fallback: float) -> float:
+    if not rows:
+        return fallback
+    num = sum(val * w for val, w in rows)
+    den = sum(w for _, w in rows)
+    return num / den if den > 0 else fallback
+
+
+def compute_history_stats(
+    league_id: str,
+    home_team: str,
+    away_team: str,
+    lookback: int = 10,
+) -> Dict[str, Any]:
+    matches = load_history_matches()
+    league_code = league_id.upper()
+    h_key = home_team.strip().lower()
+    a_key = away_team.strip().lower()
+    limit = max(1, min(lookback, 50))
+
+    league_rows = [
+        m for m in matches
+        if isinstance(m, dict) and str(m.get("league_id", "")).upper() == league_code
+    ]
+
+    if league_rows:
+        lg_goals = [
+            (float(m.get("home_goals", 0)) + float(m.get("away_goals", 0))) / 2.0
+            for m in league_rows
+        ]
+        lg_corners = [
+            (float(m.get("home_corners", 0)) + float(m.get("away_corners", 0))) / 2.0
+            for m in league_rows
+            if m.get("home_corners") is not None and m.get("away_corners") is not None
+        ]
+        prior_goal = sum(lg_goals) / len(lg_goals) if lg_goals else 1.35
+        prior_corner = (sum(lg_corners) / len(lg_corners)) / 2.0 if lg_corners else 4.9
+    else:
+        prior_goal = 1.35
+        prior_corner = 4.9
+
+    def team_recent(team_key: str) -> List[Dict[str, Any]]:
+        found: List[Dict[str, Any]] = []
+        for m in reversed(league_rows):
+            ht = str(m.get("home_team", "")).strip().lower()
+            at = str(m.get("away_team", "")).strip().lower()
+            if ht == team_key or at == team_key:
+                found.append(m)
+            if len(found) >= limit:
+                break
+        return found
+
+    h_recent = team_recent(h_key)
+    a_recent = team_recent(a_key)
+    h2h = [
+        m for m in reversed(league_rows)
+        if {
+            str(m.get("home_team", "")).strip().lower(),
+            str(m.get("away_team", "")).strip().lower(),
+        } == {h_key, a_key}
+    ][:5]
+
+    def collect_team_metrics(rows: List[Dict[str, Any]], team_key: str):
+        gf_w, ga_w, cor_w = [], [], []
+        pts = 0.0
+        for idx, m in enumerate(rows):
+            weight = 1.0 / (1.0 + idx * 0.12)
+            hg = float(m.get("home_goals", 0))
+            ag = float(m.get("away_goals", 0))
+            hc = m.get("home_corners")
+            ac = m.get("away_corners")
+
+            if str(m.get("home_team", "")).strip().lower() == team_key:
+                gf_w.append((hg, weight))
+                ga_w.append((ag, weight))
+                if hc is not None:
+                    cor_w.append((float(hc), weight))
+                pts += 3.0 if hg > ag else (1.0 if hg == ag else 0.0)
+            else:
+                gf_w.append((ag, weight))
+                ga_w.append((hg, weight))
+                if ac is not None:
+                    cor_w.append((float(ac), weight))
+                pts += 3.0 if ag > hg else (1.0 if ag == hg else 0.0)
+        return gf_w, ga_w, cor_w, pts
+
+    h_gf_w, h_ga_w, h_cor_w, h_pts = collect_team_metrics(h_recent, h_key)
+    a_gf_w, a_ga_w, a_cor_w, a_pts = collect_team_metrics(a_recent, a_key)
+
+    used_count = len(h_recent) + len(a_recent) + len(h2h)
+
+    return {
+        "history_matches_total": len(matches),
+        "league_history_total": len(league_rows),
+        "sample_size_used": used_count,
+        "home_matches_used": len(h_recent),
+        "away_matches_used": len(a_recent),
+        "h2h_matches_used": len(h2h),
+        "stats": MatchStats(
+            home_gf=round(_weighted_avg(h_gf_w, prior_goal), 2),
+            home_ga=round(_weighted_avg(h_ga_w, prior_goal), 2),
+            away_gf=round(_weighted_avg(a_gf_w, prior_goal), 2),
+            away_ga=round(_weighted_avg(a_ga_w, prior_goal), 2),
+            home_corners=round(_weighted_avg(h_cor_w, prior_corner), 2),
+            away_corners=round(_weighted_avg(a_cor_w, prior_corner), 2),
+            home_form_pts=round(min(h_pts, 15.0), 1),
+            away_form_pts=round(min(a_pts, 15.0), 1),
+            congestion_diff=0.0,
+        ),
+    }
 
 
 @app.get("/")
 def root() -> Dict[str, Any]:
+    history = load_history_matches()
     return {
         "status": "ok",
-        "version": "1.3.0",
+        "version": "1.4.0",
         "provider_configured": bool(FOOTBALL_API_KEY),
         "provider_base": FOOTBALL_API_BASE,
+        "history_matches_count": len(history),
     }
 
 
@@ -170,6 +312,22 @@ def create_key(payload: KeyCreateRequest) -> Dict[str, Any]:
     keys.append(record)
     save_keys(keys)
     return {"created": True, "label": payload.label, "api_key": api_key}
+
+
+@app.post("/v1/history/ingest")
+def ingest_history(
+    payload: HistoryIngestRequest,
+    x_api_key: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    verify_api_key(x_api_key)
+    existing = load_history_matches()
+    incoming = [m.model_dump() for m in payload.matches]
+    existing.extend(incoming)
+    save_history_matches(existing)
+    return {
+        "added": len(incoming),
+        "total_matches": len(existing),
+    }
 
 
 @app.get("/v1/fixtures/today")
@@ -253,21 +411,33 @@ def predict(
     leagues = {str(l.get("id", "")).upper(): l for l in load_leagues() if isinstance(l, dict)}
     league_info = leagues.get(league_code)
 
-    has_stats = payload.stats is not None
-    stats = payload.stats or MatchStats()
+    history_info: Optional[Dict[str, Any]] = None
+    if payload.stats is not None:
+        stats = payload.stats
+        analysis_source = "provided_stats"
+    else:
+        history_info = compute_history_stats(
+            league_id=league_code,
+            home_team=payload.home_team,
+            away_team=payload.away_team,
+            lookback=payload.lookback,
+        )
+        stats = history_info["stats"]
+        analysis_source = (
+            "history_matches"
+            if history_info["sample_size_used"] > 0
+            else "fallback_baseline"
+        )
 
-    # Form ve dinlenme etkisi (sınırlı ve dengeli)
     form_diff = max(min(stats.home_form_pts - stats.away_form_pts, 12.0), -12.0)
     rest_diff = max(min(stats.congestion_diff, 3.0), -3.0)
 
     form_factor = 1.0 + (form_diff * 0.015)
     rest_factor = 1.0 + (rest_diff * 0.02)
 
-    # Beklenen gol (xG yaklaşımı)
     lam_home = max(0.35, ((stats.home_gf + stats.away_ga) / 2.0) * form_factor * rest_factor)
     lam_away = max(0.30, ((stats.away_gf + stats.home_ga) / 2.0) / max(rest_factor, 0.85))
 
-    # 0-6 gol matrisiyle Poisson dağılımı
     home_win = draw = away_win = over_25 = btts_yes = 0.0
     max_g = 6
     for h in range(max_g + 1):
@@ -297,7 +467,6 @@ def predict(
     dc_x2 = min(probs_1x2["draw"] + probs_1x2["away"], 0.99)
     under_25 = max(1.0 - over_25, 0.01)
 
-    # Korner beklentisi
     exp_corners = (stats.home_corners + stats.away_corners) * (0.96 + 0.01 * rest_diff)
     over_85_corners = 1.0 / (1.0 + math.exp(-(exp_corners - 8.5) * 0.65))
     over_95_corners = 1.0 / (1.0 + math.exp(-(exp_corners - 9.5) * 0.65))
@@ -360,8 +529,9 @@ def predict(
         "league_id": league_code,
         "league_found": league_info is not None,
         "match": f"{payload.home_team} vs {payload.away_team}",
-        "model": "poisson_stats_v1",
-        "stats_provided": has_stats,
+        "model": "poisson_history_v1",
+        "analysis_source": analysis_source,
+        "history": history_info,
         "expected_goals": {
             "home": round(lam_home, 2),
             "away": round(lam_away, 2),
@@ -371,9 +541,4 @@ def predict(
         "fair_odds_1x2": {k: round(1.0 / max(v, 0.01), 2) for k, v in probs_1x2.items()},
         "best_play": candidates[0],
         "all_options": candidates,
-        "note": (
-            "Takım istatistikleri kullanıldı."
-            if has_stats
-            else "İstatistik gönderilmediği için varsayılan temel değerlerle hesaplandı."
-        ),
     }
