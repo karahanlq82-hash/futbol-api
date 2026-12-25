@@ -1,8 +1,11 @@
 import json
+import os
 import secrets
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+import httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
@@ -10,7 +13,23 @@ BASE_DIR = Path(__file__).resolve().parent
 LEAGUES_PATH = BASE_DIR / "leagues.json"
 KEYS_PATH = BASE_DIR / "api_keys.json"
 
-app = FastAPI(title="ANALİZ360 Futbol API", version="1.0.0")
+FOOTBALL_API_KEY = os.getenv("FOOTBALL_API_KEY", "").strip()
+FOOTBALL_API_BASE = os.getenv("FOOTBALL_API_BASE", "https://v3.football.api-sports.io").rstrip("/")
+CACHE_TTL_SECONDS = 600  # 10 dakika
+
+LEAGUE_PROVIDER_MAP: Dict[str, int] = {
+    "TR1": 203,
+    "EN1": 39,
+    "ES1": 140,
+    "IT1": 135,
+    "DE1": 78,
+    "FR1": 61,
+    "UCL": 2,
+}
+
+_FIXTURE_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+
+app = FastAPI(title="ANALİZ360 Futbol API", version="1.1.0")
 
 
 class KeyRequest(BaseModel):
@@ -75,13 +94,65 @@ def save_keys(keys: List[Dict[str, Any]]) -> None:
         json.dump(keys, f, ensure_ascii=False, indent=2)
 
 
+def verify_api_key(x_api_key: Optional[str]) -> None:
+    keys = load_keys()
+    if not keys:
+        return
+    if not x_api_key:
+        raise HTTPException(status_code=401, detail="X-API-Key gerekli")
+    valid = any((k.get("key") == x_api_key or k == x_api_key) for k in keys)
+    if not valid:
+        raise HTTPException(status_code=401, detail="Geçersiz API anahtarı")
+
+
+async def fetch_fixtures(date_str: str, league_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    if not FOOTBALL_API_KEY:
+        raise HTTPException(status_code=503, detail="FOOTBALL_API_KEY tanımlı değil")
+
+    cache_key = f"{date_str}:{league_id or 'ALL'}"
+    now = time.time()
+    cached = _FIXTURE_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < CACHE_TTL_SECONDS:
+        return cached[1]
+
+    params: Dict[str, Any] = {"date": date_str}
+    provider_league_id = LEAGUE_PROVIDER_MAP.get(league_id) if league_id else None
+    if provider_league_id:
+        params["league"] = provider_league_id
+
+    headers = {"x-apisports-key": FOOTBALL_API_KEY}
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.get(f"{FOOTBALL_API_BASE}/fixtures", params=params, headers=headers)
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"Dış API hatası: {resp.status_code}")
+        payload = resp.json()
+
+    fixtures: List[Dict[str, Any]] = []
+    for item in payload.get("response", []):
+        league_obj = item.get("league", {})
+        teams_obj = item.get("teams", {})
+        fixture_obj = item.get("fixture", {})
+        fixtures.append({
+            "fixture_id": fixture_obj.get("id"),
+            "date": fixture_obj.get("date"),
+            "status": fixture_obj.get("status", {}).get("short"),
+            "league_name": league_obj.get("name"),
+            "home_team": teams_obj.get("home", {}).get("name"),
+            "away_team": teams_obj.get("away", {}).get("name"),
+        })
+
+    _FIXTURE_CACHE[cache_key] = (now, fixtures)
+    return fixtures
+
+
 @app.get("/")
 def root() -> Dict[str, Any]:
     return {"status": "ok", "service": "ANALİZ360 Futbol API"}
 
 
 @app.get("/v1/leagues")
-def get_leagues() -> Dict[str, Any]:
+def get_leagues(x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    verify_api_key(x_api_key)
     leagues = load_leagues()
     return {"count": len(leagues), "leagues": leagues}
 
@@ -90,16 +161,23 @@ def get_leagues() -> Dict[str, Any]:
 def manage_keys(payload: KeyRequest) -> Dict[str, Any]:
     keys = load_keys()
     if payload.api_key:
-        valid = any(
-            (k.get("key") == payload.api_key or k == payload.api_key)
-            for k in keys
-        )
+        valid = any((k.get("key") == payload.api_key or k == payload.api_key) for k in keys)
         return {"valid": valid}
-
     new_key = f"a360_{secrets.token_hex(12)}"
     keys.append({"label": payload.label, "key": new_key})
     save_keys(keys)
     return {"created": True, "label": payload.label, "api_key": new_key}
+
+
+@app.get("/v1/fixtures/today")
+async def fixtures_today(
+    date: str,
+    league_id: Optional[str] = None,
+    x_api_key: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    verify_api_key(x_api_key)
+    items = await fetch_fixtures(date_str=date, league_id=league_id)
+    return {"date": date, "league_id": league_id, "count": len(items), "fixtures": items}
 
 
 @app.post("/v1/predict")
@@ -107,15 +185,7 @@ def predict(
     payload: PredictRequest,
     x_api_key: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    keys = load_keys()
-    if keys and x_api_key:
-        valid = any(
-            (k.get("key") == x_api_key or k == x_api_key)
-            for k in keys
-        )
-        if not valid:
-            raise HTTPException(status_code=401, detail="Geçersiz API anahtarı")
-
+    verify_api_key(x_api_key)
     leagues = {l.get("id"): l for l in load_leagues() if isinstance(l, dict)}
     league_info = leagues.get(payload.league_id)
 
@@ -125,5 +195,5 @@ def predict(
         "match": f"{payload.home_team} vs {payload.away_team}",
         "market": payload.market,
         "confidence": 0.65,
-        "source": "cache_or_model",
+        "source": "live_provider_ready",
     }
