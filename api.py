@@ -4,9 +4,18 @@ import os
 import secrets
 from datetime import datetime, timezone
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="77 Lig Futbol Analiz ve Tahmin API", version="1.0.0")
+app = FastAPI(title="77 Lig Futbol Analiz ve Tahmin API", version="1.1.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 KEYS_FILE = "api_keys.json"
 LEAGUES_FILE = "leagues.json"
@@ -19,8 +28,12 @@ def hash_key(raw_key: str) -> str:
 def load_json(path: str, default: dict) -> dict:
     if not os.path.exists(path):
         return default
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else default
+    except Exception:
+        return default
 
 
 def save_json(path: str, data: dict) -> None:
@@ -30,7 +43,8 @@ def save_json(path: str, data: dict) -> None:
 
 def get_leagues() -> list[str]:
     data = load_json(LEAGUES_FILE, {"leagues": []})
-    return data.get("leagues", [])
+    leagues = data.get("leagues", [])
+    return leagues if isinstance(leagues, list) else []
 
 
 class CreateKeyIn(BaseModel):
@@ -49,6 +63,11 @@ class PredictIn(BaseModel):
     away_corners_avg: float = Field(ge=0, le=20)
     home_form_pts: float = Field(default=7.5, ge=0, le=15)
     away_form_pts: float = Field(default=6.0, ge=0, le=15)
+
+
+@app.get("/")
+def root():
+    return {"status": "ok", "service": "77 Lig Futbol Analiz ve Tahmin API"}
 
 
 @app.get("/v1/leagues")
@@ -85,7 +104,7 @@ def create_key(body: CreateKeyIn):
 @app.post("/v1/predict")
 def predict(body: PredictIn, authorization: str = Header(default="")):
     leagues = get_leagues()
-    if body.league not in leagues:
+    if leagues and body.league not in leagues:
         raise HTTPException(status_code=400, detail="Lig 77 liglik listede bulunamadi")
 
     if not authorization.startswith("Bearer "):
@@ -96,7 +115,10 @@ def predict(body: PredictIn, authorization: str = Header(default="")):
 
     db = load_json(KEYS_FILE, {})
     record = db.get(key_hash)
-    if not record or not record.get("active"):
+    if record is None:
+        record = db.get(raw_key)
+
+    if not isinstance(record, dict) or not record.get("active", False):
         raise HTTPException(status_code=401, detail="Gecersiz veya pasif anahtar")
 
     allowed = record.get("allowed_leagues", ["ALL"])
@@ -104,14 +126,18 @@ def predict(body: PredictIn, authorization: str = Header(default="")):
         raise HTTPException(status_code=403, detail="Bu anahtar secilen lige yetkili degil")
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if record["last_reset"] != today:
+    last_reset = record.get("last_reset")
+    if last_reset != today:
         record["used_today"] = 0
         record["last_reset"] = today
 
-    if record["used_today"] >= record["daily_limit"]:
+    used_today = int(record.get("used_today", 0))
+    daily_limit = int(record.get("daily_limit", 500))
+
+    if used_today >= daily_limit:
         raise HTTPException(status_code=429, detail="Gunluk istek limiti doldu")
 
-    record["used_today"] += 1
+    record["used_today"] = used_today + 1
     save_json(KEYS_FILE, db)
 
     exp_goals = round((body.home_goals_avg + body.away_goals_avg) * 0.95, 2)
@@ -128,8 +154,8 @@ def predict(body: PredictIn, authorization: str = Header(default="")):
     btts_score = min(100, int((min(body.home_goals_avg, body.away_goals_avg) / 1.5) * 100))
 
     return {
-        "client": record["name"],
-        "remaining_today": record["daily_limit"] - record["used_today"],
+        "client": record.get("name", "client"),
+        "remaining_today": max(0, daily_limit - record["used_today"]),
         "league": body.league,
         "match": f"{body.home_team} vs {body.away_team}",
         "lean": lean,
